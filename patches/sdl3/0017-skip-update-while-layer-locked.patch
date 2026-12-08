@@ -1,0 +1,190 @@
+Title: Do not wait for the layer lock while a window is moved or resized
+Repository: SDL 3.4.12 with contrib SDL3-3.4.12-aros.diff (contrib 142b3ff4)
+Date: 2026-12-08
+Author: aros-sdl project
+Problem: With opaque window moves, Intuition locks the screen's layers for every step of a move or resize. WritePixelArray into the window waits for that lock, so SDL_UpdateWindowSurfaceRects of an 8x8 rectangle blocked for 250-700 ms about twice per second on real hardware (NVIDIA, 1920x1080), and for the whole drag in QEMU. The program stopped while the window moved.
+Change: The window surface is written only when AttemptLockLayerRom gets the window's layer. A skipped update is remembered; the next update, or the next event check, writes the whole surface once the layer is free.
+Scope: AROS video backend (src/video/aros)
+Upstream: candidate (aros-development-team/contrib SDL3)
+Verification: mainline x86_64 nightly 20261201 in QEMU, 2026-12-08, an SDL program updating an 8x8 rectangle per frame: before, one SDL_UpdateWindowSurfaceRects call blocked for a whole outline drag (8 s) and a whole resize (6.3 s); after, the longest call was 1.7 ms and the program kept 55-60 updates per second during opaque and outline drags and resizes, and the window showed the current picture afterwards. Raspberry Pi and x86_64 ABIv11 kits build; not run. Real hardware with opaque moves (NVIDIA): awaiting a tester run.
+Removal: when contrib's backend stops blocking on the layer lock
+---
+diff -ru a/src/video/aros/SDL_arosevents.c b/src/video/aros/SDL_arosevents.c
+--- a/src/video/aros/SDL_arosevents.c	2026-12-08 01:40:46
++++ b/src/video/aros/SDL_arosevents.c	2026-12-08 01:41:19
+@@ -36,6 +36,7 @@
+ #include "SDL_arosopengl.h"
+ #include "SDL_arosmouse.h"
+ #include "SDL_arosmisc.h"
++#include "SDL_arosframebuffer.h"
+ 
+ #include <devices/inputevent.h>
+ #include <devices/rawkeycodes.h>
+@@ -994,5 +995,9 @@
+ 
+         if (sigs & data->WBSig)
+             AROS_CheckWBEvents(_this);
++
++        /* Write surfaces whose update was skipped during a window move */
++        for (SDL_Window *window = _this->windows; window; window = window->next)
++            AROS_FlushWindowFramebuffer(window);
+     }
+ }
+\ No newline at end of file
+diff -ru a/src/video/aros/SDL_arosframebuffer.c b/src/video/aros/SDL_arosframebuffer.c
+--- a/src/video/aros/SDL_arosframebuffer.c	2026-12-08 01:40:46
++++ b/src/video/aros/SDL_arosframebuffer.c	2026-12-08 01:41:25
+@@ -88,6 +88,7 @@
+ 	 * valid while the bitmap is locked, and a display driver may keep
+ 	 * bitmaps in video memory in a layout that is not row by row. */
+ 	data->bitmap = NULL;
++	data->memfb_pending = FALSE;
+ 	data->memfb_w = window->w > 0 ? window->w : 1;
+ 	data->memfb_h = window->h > 0 ? window->h : 1;
+ 	data->memfb = AllocVec((IPTR)data->memfb_w * data->memfb_h * 4, MEMF_CLEAR);
+@@ -103,45 +104,91 @@
+ 	return true;
+ }
+ 
++/* Copy one rectangle of the surface into the window. The caller holds the
++   window's layer lock. */
++static void
++AROS_WriteFramebufferRect(SDL_WindowData *data, const struct IBox *windowBox, int x, int y, int w, int h)
++{
++	if (x < 0 || y < 0)
++		return;
++	/* stay inside the surface and inside the window */
++	w = MIN(w, data->memfb_w - x);
++	h = MIN(h, data->memfb_h - y);
++	w = MIN(w, windowBox->Width - x);
++	h = MIN(h, windowBox->Height - y);
++	if (w > 0 && h > 0)
++		WritePixelArray(data->memfb, x, y, data->memfb_w * 4, data->win->RPort,
++			x + windowBox->Left, y + windowBox->Top, w, h, RECTFMT_BGRA32);
++}
++
++/* Intuition locks the screen's layers for every step of an opaque window
++   move or resize. Waiting for that lock stopped the program for hundreds of
++   milliseconds per step, so the surface is only written when the layer is
++   free. A skipped update is remembered and the whole surface is written at
++   the next update or event check that gets the lock. */
++static void
++AROS_WriteFramebuffer(SDL_WindowData *data, const SDL_Rect *rects, int numrects)
++{
++	struct Layer *layer = data->win->RPort->Layer;
++
++	if (layer && !AttemptLockLayerRom(layer)) {
++		data->memfb_pending = TRUE;
++		return;
++	}
++
++	const struct IBox windowBox = {
++		data->win->BorderLeft,
++		data->win->BorderTop,
++		data->win->Width - data->win->BorderLeft - data->win->BorderRight,
++		data->win->Height - data->win->BorderTop - data->win->BorderBottom };
++
++	if (data->memfb_pending || rects == NULL) {
++		data->memfb_pending = FALSE;
++		AROS_WriteFramebufferRect(data, &windowBox, 0, 0, data->memfb_w, data->memfb_h);
++	} else {
++		for (int i = 0; i < numrects; ++i)
++			AROS_WriteFramebufferRect(data, &windowBox, rects[i].x, rects[i].y, rects[i].w, rects[i].h);
++	}
++
++	if (layer)
++		UnlockLayerRom(layer);
++}
++
++void
++AROS_FlushWindowFramebuffer(SDL_Window * window)
++{
++	SDL_WindowData *data = (SDL_WindowData *) window->internal;
++
++	if (data && data->memfb_pending && data->memfb && data->win && !data->__AGLCtx)
++		AROS_WriteFramebuffer(data, NULL, 0);
++}
++
+ bool
+ AROS_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window * window, const SDL_Rect * rects, int numrects)
+ {
+ 	D(bug("[SDL3:arosfb] %s()\n", __func__));
+ 
+ 	SDL_WindowData *data = (SDL_WindowData *) window->internal;
+-	if (!data->__AGLCtx)
+-		if ((data->bitmap || data->memfb) && data->win) {
+-			
+-			const struct IBox windowBox = {
+-					data->win->BorderLeft,
+-					data->win->BorderTop,
+-					data->win->Width - data->win->BorderLeft - data->win->BorderRight,
+-					data->win->Height - data->win->BorderTop - data->win->BorderBottom };
+-			
+-			for (int i = 0; i < numrects; ++i) {
+-				const SDL_Rect * r = &rects[i];
+-				int dx = r->x + windowBox.Left;
+-				int dy = r->y + windowBox.Top;
+-				int w = r->w;
+-				int h = r->h;
++	if (data->__AGLCtx || !data->win)
++		return true;
+ 
+-				if (data->bitmap) {
+-					w = MIN(w, windowBox.Width - r->x);
+-					h = MIN(h, windowBox.Height - r->y);
+-					if (w > 0 && h > 0)
+-						BltBitMapRastPort(data->bitmap,  r->x, r->y, data->win->RPort, dx, dy, w, h, 0xc0);
+-				} else if (data->memfb) {
+-					/* stay inside the surface and inside the window */
+-					if (r->x < 0 || r->y < 0)
+-						continue;
+-					w = MIN(w, data->memfb_w - r->x);
+-					h = MIN(h, data->memfb_h - r->y);
+-					w = MIN(w, windowBox.Width - r->x);
+-					h = MIN(h, windowBox.Height - r->y);
+-					if (w > 0 && h > 0)
+-						WritePixelArray(data->memfb, r->x, r->y, data->memfb_w * 4, data->win->RPort, dx, dy, w, h, RECTFMT_BGRA32);
+-				}
+-			}
++	if (data->memfb) {
++		AROS_WriteFramebuffer(data, rects, numrects);
++	} else if (data->bitmap) {
++		const struct IBox windowBox = {
++				data->win->BorderLeft,
++				data->win->BorderTop,
++				data->win->Width - data->win->BorderLeft - data->win->BorderRight,
++				data->win->Height - data->win->BorderTop - data->win->BorderBottom };
++
++		for (int i = 0; i < numrects; ++i) {
++			const SDL_Rect * r = &rects[i];
++			int w = MIN(r->w, windowBox.Width - r->x);
++			int h = MIN(r->h, windowBox.Height - r->y);
++			if (w > 0 && h > 0)
++				BltBitMapRastPort(data->bitmap, r->x, r->y, data->win->RPort,
++					r->x + windowBox.Left, r->y + windowBox.Top, w, h, 0xc0);
+ 		}
++	}
+ 	return true;
+ }
+diff -ru a/src/video/aros/SDL_arosframebuffer.h b/src/video/aros/SDL_arosframebuffer.h
+--- a/src/video/aros/SDL_arosframebuffer.h	2026-12-08 01:40:46
++++ b/src/video/aros/SDL_arosframebuffer.h	2026-12-08 01:41:02
+@@ -25,6 +25,7 @@
+ 
+ extern bool AROS_CreateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window * window, SDL_PixelFormat * format, void ** pixels, int *pitch);
+ extern bool AROS_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window * window, const SDL_Rect * rects, int numrects);
++extern void AROS_FlushWindowFramebuffer(SDL_Window * window);
+ extern void AROS_DestroyWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window * window);
+ 
+ #endif /* _SDL_arosframebuffer_h */
+diff -ru a/src/video/aros/SDL_aroswindow.h b/src/video/aros/SDL_aroswindow.h
+--- a/src/video/aros/SDL_aroswindow.h	2026-12-08 01:40:46
++++ b/src/video/aros/SDL_aroswindow.h	2026-12-08 01:41:02
+@@ -95,6 +95,7 @@
+ 	struct BitMap *bitmap;
+ 	APTR memfb;
+ 	int memfb_w, memfb_h;	/* size memfb was allocated for */
++	BOOL memfb_pending;	/* an update was skipped while the layer was locked */
+ };
+ 
+ /* Is this window shown (not iconified) */

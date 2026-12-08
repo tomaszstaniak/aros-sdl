@@ -14,3 +14,4 @@
 0014-frame-after-gl-window-shrinks.patch
 0015-gl-context-follows-recreated-window.patch
 0016-fullscreen-changes-reopen-window.patch
+0017-skip-update-while-layer-locked.patch
